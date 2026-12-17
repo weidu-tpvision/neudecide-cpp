@@ -2,6 +2,7 @@
 
 #include <cstdint>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 #include <vector>
 
@@ -14,8 +15,8 @@ enum class PieceType : uint8_t {
     UNKNOWN = 2,
     CONTROL = 3,
     USER_DEFINED = 4,
-    BYTE = 6,
     UNUSED = 5,
+    BYTE = 6,
 };
 
 struct Piece {
@@ -39,7 +40,7 @@ public:
     const std::vector<Piece>& pieces() const { return pieces_; }
 
 private:
-    void encode_segment(const std::string& raw, bool is_first_segment, std::vector<int64_t>& out) const;
+    void encode_bpe_slice(std::string_view raw_slice, std::vector<int64_t>& out) const;
 
     std::vector<Piece> pieces_;
     std::unordered_map<std::string, int64_t> piece_to_id_;
@@ -53,8 +54,10 @@ private:
     bool escape_whitespaces_ = true;
 };
 
-/// Serialize nlohmann::json identically to Python's json.dumps(obj) defaults:
+/// Serialize JSON identically to Python's json.dumps(obj) defaults:
 /// separators=(", ", ": "), ensure_ascii=True (\uXXXX escapes for non-ASCII).
+/// Use ordered_json to preserve input object key insertion order (matching Python dict).
+std::string json_dumps_py(const nlohmann::ordered_json& j);
 std::string json_dumps_py(const nlohmann::json& j);
 
 } // namespace neudecide

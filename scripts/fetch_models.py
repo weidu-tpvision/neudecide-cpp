@@ -72,20 +72,14 @@ def main() -> int:
     download_file(args.repo, "config.json", config_path, args.revision, token)
     config = json.loads(config_path.read_text(encoding="utf-8"))
 
-    # Tokenizer: prefer tokenizer.json (our pure-C++ BPE loader reads it directly), fallback to tokenizer.model
-    tok_downloaded = False
-    for tok_name in ("tokenizer.json", "tokenizer.model"):
-        try:
-            download_file(args.repo, tok_name, out_dir / tok_name, args.revision, token)
-            tok_downloaded = True
-            break
-        except urllib.error.HTTPError as e:
-            if e.code == 404:
-                continue
-            raise
-    if not tok_downloaded:
-        print("Error: neither tokenizer.json nor tokenizer.model found in repo", file=sys.stderr)
-        return 1
+    # neudecide-cpp uses a pure-C++17 BPE loader that reads tokenizer.json directly (no protobuf).
+    try:
+        download_file(args.repo, "tokenizer.json", out_dir / "tokenizer.json", args.revision, token)
+    except urllib.error.HTTPError as e:
+        if e.code == 404:
+            print("Error: tokenizer.json not found in repo (required by neudecide-cpp)", file=sys.stderr)
+            return 1
+        raise
 
     variants = config.get("variants") or {"fp32": {"graphs": config["graphs"]}}
     if args.variant not in variants:

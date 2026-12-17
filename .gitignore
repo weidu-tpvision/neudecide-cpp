@@ -1,3 +1,4 @@
 build/
 models/
+third_party/onnxruntime/
 *.part

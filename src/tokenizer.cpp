@@ -149,19 +149,20 @@ void escape_json_string_py(const std::string& s, std::string& out) {
     out.push_back('"');
 }
 
-void dump_json_py_impl(const nlohmann::json& j, std::string& out) {
+template <typename JsonType>
+void dump_json_py_impl(const JsonType& j, std::string& out) {
     if (j.is_null()) {
         out += "null";
     } else if (j.is_boolean()) {
-        out += j.get<bool>() ? "true" : "false";
+        out += j.template get<bool>() ? "true" : "false";
     } else if (j.is_number_integer()) {
-        out += std::to_string(j.get<int64_t>());
+        out += std::to_string(j.template get<int64_t>());
     } else if (j.is_number_unsigned()) {
-        out += std::to_string(j.get<uint64_t>());
+        out += std::to_string(j.template get<uint64_t>());
     } else if (j.is_number_float()) {
         out += j.dump();
     } else if (j.is_string()) {
-        escape_json_string_py(j.get<std::string>(), out);
+        escape_json_string_py(j.template get<std::string>(), out);
     } else if (j.is_array()) {
         out.push_back('[');
         for (size_t i = 0; i < j.size(); ++i) {
@@ -184,6 +185,12 @@ void dump_json_py_impl(const nlohmann::json& j, std::string& out) {
 }
 
 } // namespace
+
+std::string json_dumps_py(const nlohmann::ordered_json& j) {
+    std::string out;
+    dump_json_py_impl(j, out);
+    return out;
+}
 
 std::string json_dumps_py(const nlohmann::json& j) {
     std::string out;
@@ -215,6 +222,7 @@ BpeTokenizer BpeTokenizer::from_json(const nlohmann::json& spec) {
 
     const auto& pieces = spec.at("pieces");
     tok.pieces_.reserve(pieces.size());
+    tok.piece_to_id_.reserve(pieces.size());
     for (size_t i = 0; i < pieces.size(); ++i) {
         const auto& item = pieces[i];
         Piece p;
@@ -245,48 +253,14 @@ BpeTokenizer BpeTokenizer::from_json(const nlohmann::json& spec) {
     return tok;
 }
 
-void BpeTokenizer::encode_segment(const std::string& raw,
-                                  bool is_first_segment,
-                                  std::vector<int64_t>& out) const {
-    if (raw.empty()) return;
-
-    // Normalize whitespace matching SentencePiece identity normalizer flags
-    std::string norm;
-    norm.reserve(raw.size() + 4);
-    if (remove_extra_whitespaces_) {
-        size_t i = 0;
-        size_t end = raw.size();
-        while (i < end && is_ascii_space(raw[i])) ++i;
-        while (end > i && is_ascii_space(raw[end - 1])) --end;
-        bool prev_sp = false;
-        for (; i < end; ++i) {
-            if (is_ascii_space(raw[i])) {
-                if (!prev_sp) {
-                    norm.push_back(' ');
-                    prev_sp = true;
-                }
-            } else {
-                norm.push_back(raw[i]);
-                prev_sp = false;
-            }
-        }
-    } else {
-        norm = raw;
-    }
-
-    if (norm.empty()) return;
+void BpeTokenizer::encode_bpe_slice(std::string_view raw_slice,
+                                    std::vector<int64_t>& out) const {
+    if (raw_slice.empty()) return;
 
     std::string text;
-    text.reserve(norm.size() * 2 + 3);
-    if (add_dummy_prefix_ && is_first_segment) {
-        if (escape_whitespaces_) {
-            text += kSpWs;
-        } else {
-            text.push_back(' ');
-        }
-    }
+    text.reserve(raw_slice.size() * 2 + 3);
     if (escape_whitespaces_) {
-        for (char c : norm) {
+        for (char c : raw_slice) {
             if (c == ' ') {
                 text += kSpWs;
             } else {
@@ -294,11 +268,12 @@ void BpeTokenizer::encode_segment(const std::string& raw,
             }
         }
     } else {
-        text += norm;
+        text.append(raw_slice.data(), raw_slice.size());
     }
 
     // Split into UTF-8 characters
     std::vector<BpeNode> nodes;
+    nodes.reserve(text.size());
     for (size_t i = 0; i < text.size();) {
         size_t len = utf8_char_len(static_cast<unsigned char>(text[i]));
         if (i + len > text.size()) len = text.size() - i;
@@ -313,9 +288,13 @@ void BpeTokenizer::encode_segment(const std::string& raw,
     nodes.back().next = -1;
 
     std::priority_queue<MergeCandidate> pq;
+    std::string merged;
     auto try_push = [&](int l, int r) {
         if (l < 0 || r < 0) return;
-        std::string merged = nodes[l].text + nodes[r].text;
+        merged.clear();
+        merged.reserve(nodes[l].text.size() + nodes[r].text.size());
+        merged.append(nodes[l].text);
+        merged.append(nodes[r].text);
         auto it = piece_to_id_.find(merged);
         if (it != piece_to_id_.end()) {
             const Piece& p = pieces_[static_cast<size_t>(it->second)];
@@ -368,38 +347,64 @@ std::vector<int64_t> BpeTokenizer::encode(const std::string& text) const {
     std::vector<int64_t> out;
     if (text.empty()) return out;
 
-    // Split around user-defined symbols (e.g., <tools>, <tool_call>)
+    // 1. Normalize whitespace across the whole string first (matching SentencePiece normalizer order)
+    std::string norm;
+    norm.reserve(text.size() + 2);
+    if (remove_extra_whitespaces_) {
+        size_t i = 0;
+        size_t end = text.size();
+        while (i < end && is_ascii_space(text[i])) ++i;
+        while (end > i && is_ascii_space(text[end - 1])) --end;
+        if (i >= end) return out;
+        if (add_dummy_prefix_) {
+            norm.push_back(' ');
+        }
+        bool prev_sp = false;
+        for (; i < end; ++i) {
+            if (is_ascii_space(text[i])) {
+                if (!prev_sp) {
+                    norm.push_back(' ');
+                    prev_sp = true;
+                }
+            } else {
+                norm.push_back(text[i]);
+                prev_sp = false;
+            }
+        }
+    } else {
+        if (add_dummy_prefix_) {
+            norm.push_back(' ');
+        }
+        norm += text;
+    }
+
+    if (norm.empty()) return out;
+
+    // 2. Split around user-defined symbols (e.g., <tools>, <tool_call>) while preserving adjacent spaces
+    std::string_view sv(norm);
     size_t pos = 0;
-    bool first_seg = true;
-    while (pos < text.size()) {
-        size_t best_pos = std::string::npos;
+    while (pos < sv.size()) {
+        size_t best_pos = std::string_view::npos;
         size_t best_len = 0;
         int64_t best_id = -1;
         for (const auto& ud : user_defined_) {
-            size_t found = text.find(ud.first, pos);
-            if (found != std::string::npos &&
+            size_t found = sv.find(ud.first, pos);
+            if (found != std::string_view::npos &&
                 (found < best_pos || (found == best_pos && ud.first.size() > best_len))) {
                 best_pos = found;
                 best_len = ud.first.size();
                 best_id = ud.second;
             }
         }
-        if (best_pos == std::string::npos) {
-            encode_segment(text.substr(pos), first_seg, out);
+        if (best_pos == std::string_view::npos) {
+            encode_bpe_slice(sv.substr(pos), out);
             break;
         }
         if (best_pos > pos) {
-            encode_segment(text.substr(pos, best_pos - pos), first_seg, out);
-            first_seg = false;
-        } else if (first_seg && add_dummy_prefix_) {
-            // SentencePiece emits a dummy prefix before a leading user-defined symbol
-            // only if the symbol itself doesn't consume it; in NeuDecide <tools> is
-            // prepended by ID directly, not via encode().
-            first_seg = false;
+            encode_bpe_slice(sv.substr(pos, best_pos - pos), out);
         }
         out.push_back(best_id);
         pos = best_pos + best_len;
-        first_seg = false;
     }
     return out;
 }

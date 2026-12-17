@@ -9,7 +9,9 @@
 namespace neudecide {
 
 struct Config {
-    int threads = 0;                 // 0 = hardware_concurrency (recommend 2-4 on TV)
+    int threads = 0;                 // 0 = auto encoder intra-op threads (min(hardware_concurrency, 4))
+    int decoder_threads = 0;         // 0 = auto decoder intra-op threads (1 if !allow_spinning, else min(threads, 2))
+    bool allow_spinning = false;     // false = low CPU contention (TV-friendly); true = spin-wait for lower latency
     std::string variant = "q4";      // selects config.json["variants"][variant]
     bool constrained = true;         // enforce valid JSON tool-call grammar
     bool strict_enums = false;       // optional: also enforce JSON Schema enum values in FSM
@@ -39,6 +41,7 @@ public:
     NeuDecideEngine& operator=(const NeuDecideEngine&) = delete;
 
     /// WAV file path + JSON array string of tool definitions -> parsed tool calls.
+    /// Thread-safe: multiple threads may call generate_* concurrently on the same engine.
     std::vector<ToolCall> generate_from_wav(const std::string& wav_path,
                                             const std::string& tools_json,
                                             Timings* timings = nullptr);

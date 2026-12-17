@@ -29,12 +29,14 @@ void print_usage(const char* prog) {
     std::cerr
         << "Usage: " << prog << " <model_dir> <audio.wav> <tools.json> [options]\n"
         << "Options:\n"
-        << "  --variant NAME    Model variant from config.json (default: q4)\n"
-        << "  --threads N       ORT intra-op threads (default: hardware_concurrency)\n"
-        << "  --no-constrain    Disable grammar-constrained decoding\n"
-        << "  --strict-enums    Enforce JSON Schema enum values in grammar FSM\n"
-        << "  --repeat N        Run inference N times for warm timing (default: 1)\n"
-        << "  --json-only       Print only the JSON array of calls to stdout\n";
+        << "  --variant NAME        Model variant from config.json (default: q4)\n"
+        << "  --threads N           ORT encoder intra-op threads (default: min(hw_concurrency, 4))\n"
+        << "  --decoder-threads N   ORT decoder intra-op threads (default: 1, or 2 with --allow-spinning)\n"
+        << "  --allow-spinning      Enable ORT thread spin-waiting for lower latency on dedicated hosts\n"
+        << "  --no-constrain        Disable grammar-constrained decoding\n"
+        << "  --strict-enums        Enforce JSON Schema enum values in grammar FSM\n"
+        << "  --repeat N            Run inference N times for warm timing (default: 1)\n"
+        << "  --json-only           Print only the JSON array of calls to stdout\n";
 }
 
 } // namespace
@@ -59,6 +61,10 @@ int main(int argc, char** argv) {
             cfg.variant = argv[++i];
         } else if (arg == "--threads" && i + 1 < argc) {
             cfg.threads = std::stoi(argv[++i]);
+        } else if (arg == "--decoder-threads" && i + 1 < argc) {
+            cfg.decoder_threads = std::stoi(argv[++i]);
+        } else if (arg == "--allow-spinning") {
+            cfg.allow_spinning = true;
         } else if (arg == "--no-constrain") {
             cfg.constrained = false;
         } else if (arg == "--strict-enums") {

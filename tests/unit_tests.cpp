@@ -5,6 +5,9 @@
 #include "tokenizer.hpp"
 
 #include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
@@ -22,6 +25,18 @@ void check(bool cond, const std::string& msg) {
         std::cerr << "[FAIL] " << msg << "\n";
         ++g_failures;
     }
+}
+
+void push_u16_le(std::vector<uint8_t>& b, uint16_t v) {
+    b.push_back(static_cast<uint8_t>(v & 0xFFu));
+    b.push_back(static_cast<uint8_t>((v >> 8) & 0xFFu));
+}
+
+void push_u32_le(std::vector<uint8_t>& b, uint32_t v) {
+    b.push_back(static_cast<uint8_t>(v & 0xFFu));
+    b.push_back(static_cast<uint8_t>((v >> 8) & 0xFFu));
+    b.push_back(static_cast<uint8_t>((v >> 16) & 0xFFu));
+    b.push_back(static_cast<uint8_t>((v >> 24) & 0xFFu));
 }
 
 nlohmann::json make_toy_tokenizer_spec() {
@@ -49,14 +64,20 @@ nlohmann::json make_toy_tokenizer_spec() {
         {"\"", -1.0f},
         {":", -1.0f},
         {",", -1.0f},
+        {"0", -1.0f},
+        {"1", -1.0f},
+        {"2", -1.0f},
+        {"3", -1.0f},
         {"a", -1.0f},
         {"b", -1.0f},
         {"c", -1.0f},
         {"d", -1.0f},
         {"e", -1.0f},
+        {"f", -1.0f},
         {"g", -1.0f},
         {"h", -1.0f},
         {"i", -1.0f},
+        {"l", -1.0f},
         {"m", -1.0f},
         {"n", -1.0f},
         {"o", -1.0f},
@@ -96,35 +117,103 @@ void test_audio(const std::filesystem::path& examples_dir) {
         check(!resampled.empty(), "resampled command.wav non-empty");
     }
 
-    // 2. Resample length 44100 -> 16000
+    // 2. Resample length & boundary DC preservation (44100 -> 16000 and 48000 -> 16000)
     std::vector<float> sig(44100, 0.25f);
     auto rs = neudecide::resample_sinc(sig.data(), sig.size(), 44100, 16000);
     check(rs.size() == 16000, "resample 44100 -> 16000 produces 16000 samples");
-    check(std::abs(rs[8000] - 0.25f) < 1e-3f, "DC level preserved after resampling");
+    check(std::abs(rs[0] - 0.25f) < 1e-3f && std::abs(rs[8000] - 0.25f) < 1e-3f &&
+              std::abs(rs.back() - 0.25f) < 1e-3f,
+          "DC level preserved at center and boundaries after 44.1k->16k resampling");
 
-    // 3. PCM16 scaling
+    // 48 kHz -> 16 kHz 440 Hz sine wave fidelity
+    std::vector<float> sine48(4800, 0.0f);
+    constexpr float kTwoPi = 6.28318530718f;
+    for (size_t i = 0; i < sine48.size(); ++i) {
+        sine48[i] = 0.5f * std::sin(kTwoPi * 440.0f * static_cast<float>(i) / 48000.0f);
+    }
+    auto sine16 = neudecide::resample_sinc(sine48.data(), sine48.size(), 48000, 16000);
+    check(sine16.size() == 1600, "resample 48000 -> 16000 produces 1600 samples");
+    float max_err = 0.0f;
+    for (size_t i = 32; i + 32 < sine16.size(); ++i) {
+        float expected = 0.5f * std::sin(kTwoPi * 440.0f * static_cast<float>(i) / 16000.0f);
+        max_err = std::max(max_err, std::abs(sine16[i] - expected));
+    }
+    check(max_err < 1e-3f, "48k -> 16k polyphase sine max error < 1e-3 (got " + std::to_string(max_err) + ")");
+
+    // 3. PCM16 scaling + input validation
     int16_t pcm[3] = {0, 16384, -32768};
     auto f = neudecide::pcm16_to_mono_f32(pcm, 3, 1);
     check(std::abs(f[0] - 0.0f) < 1e-6f && std::abs(f[1] - 0.5f) < 1e-6f && std::abs(f[2] - (-1.0f)) < 1e-6f,
           "pcm16_to_mono_f32 scaling");
+
+    bool caught_bad_sr = false;
+    try {
+        (void)neudecide::resample_sinc(sig.data(), sig.size(), 0, 16000);
+    } catch (const std::invalid_argument&) {
+        caught_bad_sr = true;
+    }
+    check(caught_bad_sr, "resample_sinc rejects zero sample_rate");
+
+    // 4. WAVE_FORMAT_EXTENSIBLE (0xFFFE) + 0xFFFFFFFF streaming data chunk size clamp
+    std::vector<uint8_t> ext_wav;
+    ext_wav.insert(ext_wav.end(), {'R', 'I', 'F', 'F'});
+    push_u32_le(ext_wav, 0xFFFFFFFFu); // streaming RIFF size
+    ext_wav.insert(ext_wav.end(), {'W', 'A', 'V', 'E'});
+    ext_wav.insert(ext_wav.end(), {'f', 'm', 't', ' '});
+    push_u32_le(ext_wav, 40);          // 40-byte extensible fmt chunk
+    push_u16_le(ext_wav, 0xFFFEu);     // WAVE_FORMAT_EXTENSIBLE
+    push_u16_le(ext_wav, 1);           // 1 channel
+    push_u32_le(ext_wav, 16000);       // 16000 Hz
+    push_u32_le(ext_wav, 32000);       // byte rate
+    push_u16_le(ext_wav, 2);           // block align
+    push_u16_le(ext_wav, 16);          // bits per sample
+    push_u16_le(ext_wav, 22);          // cbSize
+    push_u16_le(ext_wav, 16);          // wValidBitsPerSample
+    push_u32_le(ext_wav, 4);           // dwChannelMask
+    push_u16_le(ext_wav, 1);           // SubFormat = PCM (1)
+    const uint8_t guid_tail[14] = {0x00, 0x00, 0x00, 0x00, 0x10, 0x00, 0x80,
+                                   0x00, 0x00, 0xAA, 0x00, 0x38, 0x9B, 0x71};
+    ext_wav.insert(ext_wav.end(), guid_tail, guid_tail + 14);
+    ext_wav.insert(ext_wav.end(), {'d', 'a', 't', 'a'});
+    push_u32_le(ext_wav, 0xFFFFFFFFu); // streaming data chunk size (tests 32-bit overflow clamp)
+    push_u16_le(ext_wav, 16384u);      // +0.5f
+    push_u16_le(ext_wav, static_cast<uint16_t>(-16384)); // -0.5f
+
+    auto tmp_wav = std::filesystem::temp_directory_path() / "neudecide_ext_test.wav";
+    {
+        std::ofstream out(tmp_wav, std::ios::binary);
+        out.write(reinterpret_cast<const char*>(ext_wav.data()), static_cast<std::streamsize>(ext_wav.size()));
+    }
+    auto ext_buf = neudecide::load_wav(tmp_wav.string());
+    std::filesystem::remove(tmp_wav);
+    check(ext_buf.sample_rate == 16000 && ext_buf.samples.size() == 2 &&
+              std::abs(ext_buf.samples[0] - 0.5f) < 1e-5f &&
+              std::abs(ext_buf.samples[1] - (-0.5f)) < 1e-5f,
+          "WAVE_FORMAT_EXTENSIBLE + 0xFFFFFFFF streaming chunk size loaded safely");
 }
 
 void test_tokenizer_and_json_dumps() {
     auto tok = neudecide::BpeTokenizer::from_json(make_toy_tokenizer_spec());
 
-    // Roundtrip ASCII + UTF-8 byte fallback
-    for (const char* raw : {"name arguments", "caf\xC3\xA9 \xF0\x9F\x8C\xB5", "[]"}) {
+    // Roundtrip ASCII, UTF-8 byte fallback, and spaces adjacent to user-defined tokens
+    for (const char* raw : {
+             "name arguments",
+             "caf\xC3\xA9 \xF0\x9F\x8C\xB5",
+             "[]",
+             "name <tool_call> arguments",
+             "<tool_call> arguments",
+         }) {
         std::string s(raw);
         auto ids = tok.encode(s);
         check(!ids.empty(), "encode non-empty for: " + s);
-        check(tok.decode(ids) == s, "roundtrip decode mismatch for: " + s);
+        check(tok.decode(ids) == s, "roundtrip decode mismatch for: '" + s + "' (got '" + tok.decode(ids) + "')");
     }
 
-    // Python json.dumps formatting parity
-    nlohmann::json obj = {{"a", 1}, {"b", "caf\xC3\xA9"}};
-    std::string dumped = neudecide::json_dumps_py(obj);
-    check(dumped == "{\"a\": 1, \"b\": \"caf\\u00e9\"}",
-          "json_dumps_py formatting mismatch: " + dumped);
+    // Python json.dumps formatting + insertion key-order parity via ordered_json
+    auto ordered = nlohmann::ordered_json::parse("{\"z\": 1, \"b\": \"caf\\u00e9\", \"a\": true}");
+    std::string dumped = neudecide::json_dumps_py(ordered);
+    check(dumped == "{\"z\": 1, \"b\": \"caf\\u00e9\", \"a\": true}",
+          "json_dumps_py ordered_json key-order/escape mismatch: " + dumped);
 }
 
 void test_parse_and_complete_calls() {
@@ -143,16 +232,25 @@ void test_parse_and_complete_calls() {
 
 void test_constrained_selector() {
     auto tok = neudecide::BpeTokenizer::from_json(make_toy_tokenizer_spec());
-    nlohmann::json tools = nlohmann::json::parse(R"([
+    nlohmann::ordered_json tools = nlohmann::ordered_json::parse(R"([
         {
             "name": "getWeather",
             "parameters": {
                 "type": "object",
                 "properties": {
                     "city": {"type": "string", "enum": ["Paris", "London"]},
-                    "days": {"type": "integer"}
+                    "days": {"type": "integer", "enum": [1, 10]}
                 },
                 "required": ["city"]
+            }
+        },
+        {
+            "name": "setMute",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "muted": {"type": "boolean", "enum": [true, false]}
+                }
             }
         },
         {
@@ -166,6 +264,7 @@ void test_constrained_selector() {
     neudecide::ConstrainedSelector sel(tok, specs, 4, 1, specials, /*strict_enums=*/false);
     check(sel.accepts_text("[]"), "accepts []");
     check(sel.accepts_text("[{\"name\": \"getTime\", \"arguments\": {}}]"), "accepts getTime");
+    check(sel.accepts_text("[{\"name\": \"setMute\", \"arguments\": {}}]"), "accepts empty args when none required");
     check(sel.accepts_text("[{\"name\": \"getWeather\", \"arguments\": {\"days\": 3, \"city\": \"Paris\"}}]"),
           "accepts getWeather any key order");
     check(sel.accepts_text("[{\"name\":\"getWeather\",\"arguments\":{\"city\":\"Berlin\",\"days\":-1.5e3}}]"),
@@ -174,30 +273,43 @@ void test_constrained_selector() {
     check(!sel.accepts_text("[{\"name\": \"getNews\", \"arguments\": {}}]"), "rejects unknown tool");
     check(!sel.accepts_text("[{\"name\": \"getWeather\", \"arguments\": {\"units\": 1}}]"), "rejects unknown key");
     check(!sel.accepts_text("[{\"name\": \"getTime\", \"arguments\": {\"x\": 1}}]"), "rejects args on 0-arg tool");
-    check(!sel.accepts_text("[{\"name\": \"getWeather\", \"arguments\": {\"city\": \"a\", \"city\": \"b\", \"city\": \"c\"}}]"),
-          "rejects > maxProperties");
+    check(!sel.accepts_text("[{\"name\": \"getWeather\", \"arguments\": {\"city\": \"Paris\", \"city\": \"London\"}}]"),
+          "rejects duplicate parameter key");
+    check(!sel.accepts_text("[{\"name\": \"getWeather\", \"arguments\": {}}]"),
+          "rejects empty arguments when required key missing");
+    check(!sel.accepts_text("[{\"name\": \"getWeather\", \"arguments\": {\"days\": 3}}]"),
+          "rejects arguments missing required key 'city'");
     check(!sel.accepts_text("[{\"name\": \"getWeather\", \"arguments\": {\"city\": Paris}}]"), "rejects unquoted string");
     check(!sel.accepts_text("[{\"name\": \"getWeather\", \"arguments\": {\"city\": \"Paris\"}}"), "rejects incomplete");
 
-    // Strict enum mode
+    // Strict enum mode (strings, shared-prefix integers [1, 10], and booleans)
     neudecide::ConstrainedSelector sel_strict(tok, specs, 4, 1, specials, /*strict_enums=*/true);
     check(sel_strict.accepts_text("[{\"name\": \"getWeather\", \"arguments\": {\"city\": \"Paris\"}}]"),
-          "strict_enums accepts listed enum");
+          "strict_enums accepts listed string enum");
     check(!sel_strict.accepts_text("[{\"name\": \"getWeather\", \"arguments\": {\"city\": \"Berlin\"}}]"),
-          "strict_enums rejects unlisted enum");
+          "strict_enums rejects unlisted string enum");
+    check(sel_strict.accepts_text("[{\"name\": \"getWeather\", \"arguments\": {\"city\": \"Paris\", \"days\": 1}}]"),
+          "strict_enums accepts integer enum 1");
+    check(sel_strict.accepts_text("[{\"name\": \"getWeather\", \"arguments\": {\"city\": \"Paris\", \"days\": 10}}]"),
+          "strict_enums accepts shared-prefix integer enum 10");
+    check(!sel_strict.accepts_text("[{\"name\": \"getWeather\", \"arguments\": {\"city\": \"Paris\", \"days\": 12}}]"),
+          "strict_enums rejects unlisted integer enum 12");
+    check(sel_strict.accepts_text("[{\"name\": \"setMute\", \"arguments\": {\"muted\": true}}]"),
+          "strict_enums accepts boolean enum");
 
-    // Step-by-step forced <tool_call> -> [] -> EOS
+    // Step-by-step forced <tool_call> -> call with shared-prefix integer enum 10 -> EOS
+    neudecide::ConstrainedSelector sel_step(tok, specs, 4, 1, specials, /*strict_enums=*/true);
     std::vector<float> logits(tok.vocab_size(), 0.0f);
-    check(sel.select(logits.data(), logits.size()) == 4, "step 0 forces <tool_call>");
-    auto empty_ids = tok.encode("[]");
-    for (int64_t tid : empty_ids) {
+    check(sel_step.select(logits.data(), logits.size()) == 4, "step 0 forces <tool_call>");
+    auto call_ids = tok.encode("[{\"name\": \"getWeather\", \"arguments\": {\"city\": \"Paris\", \"days\": 10}}]");
+    for (int64_t tid : call_ids) {
         std::fill(logits.begin(), logits.end(), 0.0f);
         logits[1] = 9.0f; // EOS disallowed mid-sequence
         logits[static_cast<size_t>(tid)] = 5.0f;
-        check(sel.select(logits.data(), logits.size()) == tid, "follows valid grammar token");
+        check(sel_step.select(logits.data(), logits.size()) == tid, "follows valid grammar token (including 1 -> 10)");
     }
     std::fill(logits.begin(), logits.end(), 0.0f);
-    check(sel.select(logits.data(), logits.size()) == 1, "emits EOS once complete");
+    check(sel_step.select(logits.data(), logits.size()) == 1, "emits EOS once complete");
 }
 
 } // namespace

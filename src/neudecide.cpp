@@ -9,10 +9,14 @@
 #include <algorithm>
 #include <array>
 #include <chrono>
+#include <cmath>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <memory>
+#include <mutex>
 #include <stdexcept>
+#include <thread>
 #include <unordered_set>
 
 namespace fs = std::filesystem;
@@ -31,6 +35,27 @@ std::string read_text_file(const fs::path& p) {
     if (!f) throw std::runtime_error("Cannot open file: " + p.string());
     return std::string((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
 }
+
+int resolve_encoder_threads(const Config& c) {
+    if (c.threads > 0) return c.threads;
+    int hw = static_cast<int>(std::thread::hardware_concurrency());
+    if (hw < 1) hw = 1;
+    return std::min(hw, 4);
+}
+
+int resolve_decoder_threads(const Config& c) {
+    if (c.decoder_threads > 0) return c.decoder_threads;
+    const int enc_t = resolve_encoder_threads(c);
+    // Single-token M=1 GEMVs suffer futex wake-up overhead when allow_spinning is disabled;
+    // default to 1 thread unless spinning is enabled (where 2 threads gives peak throughput).
+    return c.allow_spinning ? std::min(enc_t, 2) : 1;
+}
+
+struct PreparedTools {
+    std::string raw_json;
+    std::vector<int64_t> ids;
+    std::vector<ToolSpec> specs;
+};
 
 } // namespace
 
@@ -58,12 +83,12 @@ struct NeuDecideEngine::Impl {
     OrtSessionWrapper tool_encoder;
     OrtSessionWrapper decoder_step;
 
-    // Cache encoded tools_ids when tools_json repeats across TV utterances
-    std::string cached_tools_raw;
-    std::vector<int64_t> cached_tools_ids;
-    std::vector<ToolSpec> cached_tool_specs;
+    // Thread-safe 4-entry LRU cache of tokenized tool schemas across utterances / UI contexts
+    static constexpr size_t kMaxToolsCache = 4;
+    std::mutex tools_mu;
+    std::vector<std::shared_ptr<const PreparedTools>> tools_cache;
 
-    static nlohmann::json resolve_graphs(const nlohmann::json& cfg_json, const std::string& variant) {
+    static const nlohmann::json& resolve_graphs(const nlohmann::json& cfg_json, const std::string& variant) {
         if (cfg_json.contains("variants") && cfg_json["variants"].is_object()) {
             const auto& variants = cfg_json["variants"];
             if (!variants.contains(variant)) {
@@ -78,9 +103,28 @@ struct NeuDecideEngine::Impl {
         : cfg(c),
           model_cfg(nlohmann::json::parse(read_text_file(model_dir / "config.json"))),
           tokenizer(BpeTokenizer::from_json_file((model_dir / "tokenizer.json").string())),
-          audio_encoder((model_dir / resolve_graphs(model_cfg, c.variant).at("audio_encoder").get<std::string>()).string(), c.threads),
-          tool_encoder((model_dir / resolve_graphs(model_cfg, c.variant).at("tool_encoder").get<std::string>()).string(), c.threads),
-          decoder_step((model_dir / resolve_graphs(model_cfg, c.variant).at("decoder_step").get<std::string>()).string(), c.threads) {
+          audio_encoder(
+              (model_dir / resolve_graphs(model_cfg, c.variant).at("audio_encoder").get<std::string>()).string(),
+              resolve_encoder_threads(c),
+              c.allow_spinning),
+          tool_encoder(
+              (model_dir / resolve_graphs(model_cfg, c.variant).at("tool_encoder").get<std::string>()).string(),
+              resolve_encoder_threads(c),
+              c.allow_spinning),
+          decoder_step(
+              (model_dir / resolve_graphs(model_cfg, c.variant).at("decoder_step").get<std::string>()).string(),
+              resolve_decoder_threads(c),
+              c.allow_spinning) {
+        if (audio_encoder.output_names().size() < 2) {
+            throw std::runtime_error("audio_encoder ONNX graph must have at least 2 outputs");
+        }
+        if (tool_encoder.output_names().size() < 3) {
+            throw std::runtime_error("tool_encoder ONNX graph must have at least 3 outputs");
+        }
+        if (decoder_step.output_names().size() < 3) {
+            throw std::runtime_error("decoder_step ONNX graph must have at least 3 outputs");
+        }
+
         sample_rate = model_cfg.value("sample_rate", 16000);
         max_audio_seconds = model_cfg.value("max_audio_seconds", 30.0);
         max_tools_len = model_cfg.value("max_tools_len", 1536u);
@@ -100,26 +144,50 @@ struct NeuDecideEngine::Impl {
         }
     }
 
-    void prepare_tools(const std::string& tools_json) {
-        if (tools_json == cached_tools_raw && !cached_tools_ids.empty()) {
-            return;
+    std::shared_ptr<const PreparedTools> prepare_tools(const std::string& tools_json) {
+        {
+            std::lock_guard<std::mutex> lock(tools_mu);
+            for (auto it = tools_cache.begin(); it != tools_cache.end(); ++it) {
+                if ((*it)->raw_json == tools_json) {
+                    auto hit = *it;
+                    if (it != tools_cache.begin()) {
+                        tools_cache.erase(it);
+                        tools_cache.insert(tools_cache.begin(), hit);
+                    }
+                    return hit;
+                }
+            }
         }
-        nlohmann::json parsed = nlohmann::json::parse(tools_json);
+
+        // Preserve input object key order identically to Python's json.loads + json.dumps.
+        nlohmann::ordered_json parsed = nlohmann::ordered_json::parse(tools_json);
         std::string canonical = json_dumps_py(parsed);
 
-        std::vector<int64_t> ids;
-        ids.push_back(tools_id);
+        auto prepared = std::make_shared<PreparedTools>();
+        prepared->raw_json = tools_json;
+        prepared->ids.push_back(tools_id);
         auto tok_ids = tokenizer.encode(canonical);
-        ids.insert(ids.end(), tok_ids.begin(), tok_ids.end());
-        if (ids.size() > max_tools_len) {
-            std::cerr << "[neudecide] warning: tool list is " << ids.size()
+        prepared->ids.insert(prepared->ids.end(), tok_ids.begin(), tok_ids.end());
+        if (prepared->ids.size() > max_tools_len) {
+            std::cerr << "[neudecide] warning: tool list is " << prepared->ids.size()
                       << " tokens; truncated to " << max_tools_len << "\n";
-            ids.resize(max_tools_len);
+            prepared->ids.resize(max_tools_len);
         }
+        prepared->specs = extract_tool_specs(parsed);
 
-        cached_tools_raw = tools_json;
-        cached_tools_ids = std::move(ids);
-        cached_tool_specs = extract_tool_specs(parsed);
+        {
+            std::lock_guard<std::mutex> lock(tools_mu);
+            for (const auto& entry : tools_cache) {
+                if (entry->raw_json == tools_json) {
+                    return entry;
+                }
+            }
+            if (tools_cache.size() >= kMaxToolsCache) {
+                tools_cache.pop_back();
+            }
+            tools_cache.insert(tools_cache.begin(), prepared);
+        }
+        return prepared;
     }
 
     std::string decode_ids(const std::vector<int64_t>& ids) const {
@@ -156,31 +224,69 @@ std::vector<int64_t> NeuDecideEngine::generate_ids_from_f32(const float* mono_sa
                                                             int sample_rate,
                                                             const std::string& tools_json,
                                                             Timings* timings) {
+    if (sample_rate <= 0) {
+        throw std::invalid_argument("sample_rate must be > 0");
+    }
+    if (num_samples > 0 && !mono_samples) {
+        throw std::invalid_argument("mono_samples pointer is null");
+    }
+
     auto t_total = Clock::now();
     auto t0 = t_total;
 
-    std::vector<float> waveform = resample_sinc(mono_samples, num_samples, sample_rate, impl_->sample_rate);
-    const size_t max_samples = static_cast<size_t>(impl_->max_audio_seconds * impl_->sample_rate);
-    if (waveform.size() > max_samples) {
-        waveform.resize(max_samples);
+    const size_t max_target_samples = static_cast<size_t>(impl_->max_audio_seconds * impl_->sample_rate);
+    std::vector<float> resampled_buf;
+    float empty_wf = 0.0f;
+    const float* wf_ptr = &empty_wf;
+    size_t wf_size = 0;
+
+    if (sample_rate == impl_->sample_rate) {
+        // Zero-copy fast path when input audio is already at 16 kHz.
+        wf_size = std::min(num_samples, max_target_samples);
+        if (wf_size > 0) {
+            wf_ptr = mono_samples;
+        }
+    } else {
+        // Clamp input duration before resampling (keeping +64 samples for filter tap margin).
+        const size_t max_in_samples =
+            static_cast<size_t>(std::ceil(impl_->max_audio_seconds * static_cast<double>(sample_rate))) + 64;
+        const size_t clamped_in = std::min(num_samples, max_in_samples);
+        resampled_buf = resample_sinc(mono_samples, clamped_in, sample_rate, impl_->sample_rate);
+        if (resampled_buf.size() > max_target_samples) {
+            resampled_buf.resize(max_target_samples);
+        }
+        wf_size = resampled_buf.size();
+        if (wf_size > 0) {
+            wf_ptr = resampled_buf.data();
+        }
     }
-    impl_->prepare_tools(tools_json);
+
+    auto prepared_tools = impl_->prepare_tools(tools_json);
     double prep_ms = elapsed_ms(t0);
 
     // 1. audio_encoder
     auto t_ae = Clock::now();
-    int64_t wf_len_val = static_cast<int64_t>(waveform.size());
+    int64_t wf_len_val = static_cast<int64_t>(wf_size);
     std::array<int64_t, 2> wf_shape = {1, wf_len_val};
     std::array<int64_t, 1> len_shape = {1};
 
-    std::vector<Ort::Value> ae_inputs;
-    ae_inputs.push_back(Ort::Value::CreateTensor<float>(
-        impl_->audio_encoder.mem_info(), waveform.data(), waveform.size(), wf_shape.data(), wf_shape.size()));
-    ae_inputs.push_back(Ort::Value::CreateTensor<int64_t>(
-        impl_->audio_encoder.mem_info(), &wf_len_val, 1, len_shape.data(), len_shape.size()));
+    std::array<Ort::Value, 2> ae_inputs = {
+        Ort::Value::CreateTensor<float>(
+            impl_->audio_encoder.mem_info(),
+            const_cast<float*>(wf_ptr),
+            wf_size,
+            wf_shape.data(),
+            wf_shape.size()),
+        Ort::Value::CreateTensor<int64_t>(
+            impl_->audio_encoder.mem_info(),
+            &wf_len_val,
+            1,
+            len_shape.data(),
+            len_shape.size()),
+    };
 
     const char* ae_in_names[] = {"waveform", "waveform_len"};
-    auto ae_out_names = impl_->audio_encoder.output_name_ptrs();
+    const auto& ae_out_names = impl_->audio_encoder.output_name_ptrs();
     auto ae_outputs = impl_->audio_encoder.session().Run(
         Ort::RunOptions{nullptr}, ae_in_names, ae_inputs.data(), ae_inputs.size(),
         ae_out_names.data(), ae_out_names.size());
@@ -188,19 +294,20 @@ std::vector<int64_t> NeuDecideEngine::generate_ids_from_f32(const float* mono_sa
 
     // 2. tool_encoder (zero-copy handoff of audio_embeds and audio_len)
     auto t_te = Clock::now();
-    std::array<int64_t, 2> tools_shape = {1, static_cast<int64_t>(impl_->cached_tools_ids.size())};
-    std::vector<Ort::Value> te_inputs;
-    te_inputs.push_back(std::move(ae_outputs[0]));
-    te_inputs.push_back(std::move(ae_outputs[1]));
-    te_inputs.push_back(Ort::Value::CreateTensor<int64_t>(
-        impl_->tool_encoder.mem_info(),
-        impl_->cached_tools_ids.data(),
-        impl_->cached_tools_ids.size(),
-        tools_shape.data(),
-        tools_shape.size()));
+    std::array<int64_t, 2> tools_shape = {1, static_cast<int64_t>(prepared_tools->ids.size())};
+    std::array<Ort::Value, 3> te_inputs = {
+        std::move(ae_outputs[0]),
+        std::move(ae_outputs[1]),
+        Ort::Value::CreateTensor<int64_t>(
+            impl_->tool_encoder.mem_info(),
+            const_cast<int64_t*>(prepared_tools->ids.data()),
+            prepared_tools->ids.size(),
+            tools_shape.data(),
+            tools_shape.size()),
+    };
 
     const char* te_in_names[] = {"audio_embeds", "audio_len", "tools_ids"};
-    auto te_out_names = impl_->tool_encoder.output_name_ptrs();
+    const auto& te_out_names = impl_->tool_encoder.output_name_ptrs();
     auto te_outputs = impl_->tool_encoder.session().Run(
         Ort::RunOptions{nullptr}, te_in_names, te_inputs.data(), te_inputs.size(),
         te_out_names.data(), te_out_names.size());
@@ -212,7 +319,7 @@ std::vector<int64_t> NeuDecideEngine::generate_ids_from_f32(const float* mono_sa
     if (impl_->cfg.constrained) {
         selector = std::make_unique<ConstrainedSelector>(
             impl_->tokenizer,
-            impl_->cached_tool_specs,
+            prepared_tools->specs,
             impl_->tool_call_id,
             impl_->eos_id,
             impl_->special_ids,
@@ -231,7 +338,7 @@ std::vector<int64_t> NeuDecideEngine::generate_ids_from_f32(const float* mono_sa
 
     const char* dec_in_names[] = {
         "input_ids", "past_key", "past_value", "cross_key", "cross_value", "encoder_mask"};
-    auto dec_out_names = impl_->decoder_step.output_name_ptrs();
+    const auto& dec_out_names = impl_->decoder_step.output_name_ptrs();
 
     const int limit = impl_->cfg.max_new_tokens > 0 ? impl_->cfg.max_new_tokens : impl_->max_answer_len;
     int64_t token = impl_->eos_id; // decoder starts from EOS
@@ -243,19 +350,11 @@ std::vector<int64_t> NeuDecideEngine::generate_ids_from_f32(const float* mono_sa
         Ort::Value input_ids = Ort::Value::CreateTensor<int64_t>(
             impl_->decoder_step.mem_info(), &token, 1, id_shape.data(), id_shape.size());
 
-        std::array<Ort::Value, 6> dec_inputs = {
-            std::move(input_ids),
-            std::move(past_key),
-            std::move(past_value),
-            Ort::Value{nullptr},
-            Ort::Value{nullptr},
-            Ort::Value{nullptr},
-        };
         // Borrow cross_key, cross_value, encoder_mask without copying
         const OrtValue* raw_inputs[6] = {
-            static_cast<const OrtValue*>(dec_inputs[0]),
-            static_cast<const OrtValue*>(dec_inputs[1]),
-            static_cast<const OrtValue*>(dec_inputs[2]),
+            static_cast<const OrtValue*>(input_ids),
+            static_cast<const OrtValue*>(past_key),
+            static_cast<const OrtValue*>(past_value),
             static_cast<const OrtValue*>(te_outputs[0]),
             static_cast<const OrtValue*>(te_outputs[1]),
             static_cast<const OrtValue*>(te_outputs[2]),

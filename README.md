@@ -83,7 +83,9 @@ Per-stage latency (`load`, `prep`, `audio_enc`, `tool_enc`, `decode`, `total`) a
 | Flag | Description |
 |---|---|
 | `--variant NAME` | Variant from `config.json` (default: `q4`) |
-| `--threads N` | ONNX Runtime intra-op thread count (default: `hardware_concurrency`) |
+| `--threads N` | ONNX Runtime encoder intra-op thread count (default: `min(hardware_concurrency, 4)`) |
+| `--decoder-threads N` | ONNX Runtime decoder intra-op thread count (default: `1`, or `2` with `--allow-spinning`) |
+| `--allow-spinning` | Enable ONNX Runtime thread spin-waiting for lower latency on dedicated hosts |
 | `--no-constrain` | Disable grammar-constrained decoding (raw greedy argmax) |
 | `--strict-enums` | Also enforce JSON Schema `enum` values inside the C++ grammar FSM |
 | `--repeat N` | Run inference `N` times and report timings for the final warm run |
