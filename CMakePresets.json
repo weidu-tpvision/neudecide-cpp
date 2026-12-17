@@ -1,0 +1,41 @@
+{
+  "version": 3,
+  "cmakeMinimumRequired": {
+    "major": 3,
+    "minor": 20,
+    "patch": 0
+  },
+  "configurePresets": [
+    {
+      "name": "base",
+      "hidden": true,
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Release"
+      }
+    },
+    {
+      "name": "x86",
+      "displayName": "Linux x86_64 (native)",
+      "inherits": "base",
+      "binaryDir": "${sourceDir}/build/x86"
+    },
+    {
+      "name": "arm32",
+      "displayName": "Linux arm32 cross-compile (armv7-a NEON hard-float)",
+      "inherits": "base",
+      "binaryDir": "${sourceDir}/build/arm32",
+      "toolchainFile": "${sourceDir}/cmake/toolchain-linux-arm32.cmake"
+    }
+  ],
+  "buildPresets": [
+    { "name": "x86", "configurePreset": "x86" },
+    { "name": "arm32", "configurePreset": "arm32" }
+  ],
+  "testPresets": [
+    {
+      "name": "x86",
+      "configurePreset": "x86",
+      "output": { "outputOnFailure": true }
+    }
+  ]
+}
